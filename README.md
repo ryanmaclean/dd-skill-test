@@ -37,7 +37,7 @@ Complete Datadog automation with 65 bash scripts and 65 Python scripts providing
 
 ### Quick Install (NPM - Coming Soon)
 ```bash
-npx skills add anthropic/dd-skill-test
+npx skills add ryanmaclean/dd-skill
 ```
 
 ### Manual Installation
