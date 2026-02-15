@@ -1,0 +1,6 @@
+logs:
+  - type: file
+    path: /tmp/macos-unifiedlog-*.jsonl
+    service: macos
+    source: macos.unifiedlog
+

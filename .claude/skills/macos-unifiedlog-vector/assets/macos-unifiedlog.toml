@@ -1,0 +1,132 @@
+# Stream macOS Unified Logs, reduce noise, redact common secrets, and write JSONL for Datadog Agent to tail.
+#
+# Notes:
+# - This runs as a user LaunchAgent (not a system daemon).
+# - Keep volume sane: prefer targeted drops and "faults-only" strategies for noisy daemons.
+
+data_dir = "__VECTOR_DATA_DIR__"
+
+[sources.macos_unifiedlog]
+type = "exec"
+command = [
+  "/usr/bin/log", "stream",
+  "--style", "ndjson",
+  "--color", "none",
+  "--level", "debug",
+  "--type", "log",
+  "--predicate",
+  # Keep errors/faults everywhere, plus full logs for our main processes.
+  "(messageType == 'Error' OR messageType == 'Fault') OR (process IN {'openclaw-gateway','openclaw','node','python3','python','datadog-agent','vector','CodexBar'})",
+]
+mode = "streaming"
+
+[transforms.parse_json]
+type = "remap"
+inputs = ["macos_unifiedlog"]
+source = '''
+parsed = parse_json(.message) ?? null
+if is_null(parsed) {
+  ._drop = true
+} else {
+  . = parsed
+}
+'''
+
+[transforms.keep_relevant]
+type = "filter"
+inputs = ["parse_json"]
+condition = '''
+mt = downcase(to_string(.messageType) ?? "")
+proc = to_string(.process) ?? ""
+subsystem = to_string(.subsystem) ?? ""
+msg = to_string(.eventMessage) ?? to_string(.message) ?? ""
+
+# Derive process name when Unified Log omits `.process`.
+if proc == "" {
+  proc_path = to_string(.processImagePath) ?? ""
+  if proc_path == "" { proc_path = to_string(.senderImagePath) ?? "" }
+  if proc_path != "" {
+    m = parse_regex(proc_path, r'.*/(?P<name>[^/]+)$') ?? {}
+    proc = to_string(m.name)
+  }
+}
+
+is_high_value = includes(["openclaw-gateway", "openclaw", "datadog-agent", "vector", "CodexBar"], proc)
+is_lang_runtime = includes(["node", "python3", "python"], proc)
+is_non_apple = subsystem != "" && !starts_with(subsystem, "com.apple.")
+
+# Drop a very noisy, usually non-actionable WebKit cancellation error spam from CodexBar.
+is_codexbar_webkit_cancel = (proc == "CodexBar" && subsystem == "com.apple.WebKit" && contains(msg, "didFailProvisionalLoadForFrame") && contains(msg, "code=-999"))
+
+# Some Apple daemons are extremely noisy with low actionability; keep their faults but drop their errors.
+is_faults_only_process = includes([
+  "imagent",
+  "mediaanalysisd",
+  "routined",
+], proc)
+is_faults_only_error = (is_faults_only_process && mt == "error")
+
+!exists(._drop) &&
+  !is_codexbar_webkit_cancel &&
+  !is_faults_only_error &&
+  (
+    is_high_value ||
+    mt == "fault" ||
+    (mt == "error") ||
+    (is_lang_runtime && (mt == "error" || mt == "fault")) ||
+    (is_non_apple && mt != "debug")
+  )
+'''
+
+[transforms.normalize_redact]
+type = "remap"
+inputs = ["keep_relevant"]
+source = '''
+mt = downcase(to_string(.messageType) ?? "")
+proc = to_string(.process) ?? ""
+msg = to_string(.eventMessage) ?? to_string(.message) ?? ""
+
+# Best-effort redaction. (Don't treat this as a security boundary.)
+msg = replace(msg, r'(?i)dd-api-key=[^,\\s]+' , "dd-api-key=REDACTED")
+msg = replace(msg, r'(?i)dd_api_key=[^,\\s]+' , "dd_api_key=REDACTED")
+msg = replace(msg, r'(?i)dd_app_key=[^,\\s]+' , "dd_app_key=REDACTED")
+msg = replace(msg, r'(?i)api[_-]?key=[^,\\s]+' , "api_key=REDACTED")
+msg = replace(msg, r'(?i)(authorization:\\s*bearer\\s+)[^,\\s]+' , "authorization: bearer REDACTED")
+msg = replace(msg, r'(?i)(x-api-key=)[^,\\s]+' , "x-api-key=REDACTED")
+msg = replace(msg, r'(?i)(x-api-key:\\s*)[^,\\s]+' , "x-api-key: REDACTED")
+
+if proc == "" {
+  proc_path = to_string(.processImagePath) ?? ""
+  if proc_path == "" { proc_path = to_string(.senderImagePath) ?? "" }
+  if proc_path != "" {
+    m = parse_regex(proc_path, r'.*/(?P<name>[^/]+)$') ?? {}
+    proc = to_string(m.name)
+  }
+}
+
+.message = msg
+.ddsource = "macos.unifiedlog"
+.service = if proc != "" { proc } else { "macos" }
+.status = if mt != "" { mt } else { "info" }
+.process = proc
+.subsystem = to_string(.subsystem) ?? null
+.category = to_string(.category) ?? null
+
+ts = if !is_null(.timestamp) { .timestamp } else { .time }
+.timestamp = if is_string(ts) { ts } else { now() }
+
+del(.eventMessage)
+del(.messageType)
+del(.senderImagePath)
+del(.processImagePath)
+del(.machTimestamp)
+del(.formatString)
+del(.timezoneName)
+'''
+
+[sinks.unifiedlog_file]
+type = "file"
+inputs = ["normalize_redact"]
+path = "/tmp/macos-unifiedlog-%F-%H.jsonl"
+encoding.codec = "json"
+
