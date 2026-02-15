@@ -63,6 +63,17 @@ is_faults_only_process = includes([
   "imagent",
   "mediaanalysisd",
   "routined",
+  # Common high-volume Apple daemons that spam errors with low actionability in dev.
+  "triald",
+  "triald_system",
+  "runningboardd",
+  "deleted",
+  "spotlightknowledged",
+  "dasd",
+  "apsd",
+  "corespotlightd",
+  "backupd",
+  "parsec-fbf",
 ], proc)
 is_faults_only_error = (is_faults_only_process && mt == "error")
 
@@ -129,4 +140,3 @@ type = "file"
 inputs = ["normalize_redact"]
 path = "/tmp/macos-unifiedlog-%F-%H.jsonl"
 encoding.codec = "json"
-
